@@ -121,6 +121,7 @@ ASTRA_STEPS = (6, 4, 1)
 ASTRA62 = "gpt-6.2-astra"
 LATE = "gpt-6.3-astra"
 LATE_FIRST = 5
+SKIP_ROUND, SKIP_SPENT, SKIP_REFUSED = 4, 1250000, False
 LATE_THINKING = 5500
 LATE_NEED = 11500
 LIGHT_NEED = 6000
@@ -131,6 +132,11 @@ LAST_CALL = (SOL, "high")
 LAST_NEED, LAST_MAX, LAST_TIMES = 9000, 14000, 1
 LATE_SAFETY = 0.015
 LA_CAP = 8000
+WIDE_PHOTO = 1200
+EDIT_FROM = 7
+EDIT_CHARS = 40000
+WIDE_ROUND_COST = {("gpt-6.2-sol", "xhigh"): (3700, 14700), ("gpt-6.2-sol", "high"): (2000, 14700), ("gpt-6.2-sol", "max"): (22700, 14700),
+                   ("gpt-6.2-astra", "high"): (800, 14700), ("gpt-6.3-astra", "high"): (3900, 15200)}
 P12_EFFORT = "high"
 P12_STEP = -1
 P12_MAX_OUTPUT = 6000
@@ -147,7 +153,6 @@ LEAN_ID = 9962
 LEAN_MAX_OUTPUT = 4096
 LEAN_MIN_OUTPUT = LEAN_MAX_OUTPUT // 2
 LEAN_HELD_IMAGES = 1 + len(lean.ANGLES)
-CAMERA_MAX_OUTPUT = 3000
 LEVEL_VIEW = RenderOptions(thetas=(0,), phis=(0,), img_size=384, gap=0, bg_color="ffffff", lighting="neutral")
 
 FRONT_JUDGE = RenderOptions(thetas=(30, 330, 0, 0), phis=(0, 0, 15, -30), img_size=1024, gap=0, bg_color="ffffff",
@@ -903,6 +908,7 @@ class Pipeline:
         self.late_cap = ASTRA_MAX_OUTPUT
         self.heavy = 0
         self.late = False
+        self.refused: set[int] = set()
         self.last, self.last_used = False, 0
         self.full_used = False
         self.gate_estimate = None
@@ -1012,6 +1018,12 @@ class Pipeline:
                 - 2 * worst_case(SOL, 900, 3, LATE_ASK) - tokens * weights["input_credits_per_token"])
         return int(left // weights["output_credits_per_token"])
 
+    def skips(self, index: int) -> bool:
+        """The last full round before the edits is left out on a wide photo when the run is already expensive or when the
+        round before it was refused (each only if switched on above), so that its credits go to the edits."""
+        return (index == SKIP_ROUND and bool(self.plan.full) and self.wide_photo()
+                and (0 < SKIP_SPENT < self.budget.credits or (SKIP_REFUSED and SKIP_ROUND - 1 in self.refused)))
+
     def fit_rest(self, base: list[Step], index: int, module: Candidate) -> list[Step]:
         """Rounds before LATE_FIRST follow the full schedule. After them come edits by LATE while the credits allow one.
         A photo with no room for a first edit keeps the full schedule to its end."""
@@ -1104,12 +1116,16 @@ class Pipeline:
         text = int(len(self.instructions) + chars + len(prompts.REWRITE_PATCH) + 400)
         asks_by_views = {views: self.gate_reserve(views) for views in {step.gate_views for step in rest}}
 
+        measured = WIDE_ROUND_COST if self.wide_photo() else {}
+
         def rewrite_cost(step: Step) -> float:
             model, effort = step.rewrites[0]
             from .budget import CHARS_PER_TOKEN, TOKENS_PER_IMAGE
             cap = self.astra_cap if model == ASTRA else EFFORT_MAX_OUTPUT.get(effort, GENERATE_MAX_OUTPUT)
             reasoning = self.rewrite_usage.get((model, effort), cap // 4)
             other = (text - chars) / CHARS_PER_TOKEN + 7 * TOKENS_PER_IMAGE
+            if (model, effort) in measured:
+                reasoning, other = measured[model, effort]
             weights = PRICING["models"][model]
             return (weights["input_credits_per_token"] * (other + size)
                     + weights["output_credits_per_token"] * (reasoning + size * (ratio if step.patch else 1.0)))
@@ -1136,7 +1152,7 @@ class Pipeline:
         at = lambda steps: [k - index for k in steps if index <= k < index + len(rest)]
         moves = ([("high", i) for i in at(LATE_STEPS)] + [("xhigh", i) for i in at(ASTRA_STEPS) if rest[i].rewrites[:1]
                   and rest[i].rewrites[0][0] == ASTRA] + [("drop", i) for i in at(LATE_STEPS) if i]
-                 + [("xhigh", i) for i in at(MID_STEPS)] + [("high", i) for i in at(MID_STEPS)]
+                 + [("xhigh", i) for i in at(MID_STEPS)] + [("high", i) for i in at(MID_STEPS[:-1])]
                  + [("drop", i) for i in at(MID_STEPS) if i]
                  + [("xhigh", i) for i in at(EARLY_STEPS)] + [("high", i) for i in at(EARLY_STEPS)])
         moves = [(kind, i) for kind, i in moves if kind != "high" or base[index + i].rewrites[:1] != ((SOL, "max"),)]
@@ -1235,6 +1251,8 @@ class Pipeline:
             gaps.append(one - two if parent_first else two - one)
             notes.append((f"from {angle}", parent_first, str(answer.get("issues", ""))))
         kept = bool(gaps) and sum(gaps) / len(gaps) >= -JUDGE_DRAW
+        if len(gaps) == len(asks) and not kept:
+            self.refused.add(index)
         self.gate_notes = gate_notes(notes, kept)
         return kept
 
@@ -1385,6 +1403,8 @@ class Pipeline:
                     start: str = "plain") -> Call:
         target = prompts.TARGET_INVENTORY if start == "inventory" else prompts.TARGET_PROPORTIONS if start == "proportions" else prompts.TARGET
         content = [{"type": "input_text", "text": target}, self.target, *self.closeup, *extra]
+        if request_id == 1 and self.wide_photo():
+            content[0]["text"] += '\nBefore coding, silently map the reference silhouette onto a unit square. Locate its widest and narrowest sections, the visible top and base, and the two largest gaps inside or between parts. Build the main volumes in a shared coordinate system so their projected spans and those gaps match the photo from the reference direction. Check that thickness and depth still read from a lower oblique view. Keep the same scale relationships as you add surface detail.'
         cap = (self.late_cap if model == LATE else LA_CAP if model == ASTRA62 else self.astra_cap if model == ASTRA
                else EFFORT_MAX_OUTPUT.get(effort, GENERATE_MAX_OUTPUT))
         return Call(request_id, model, self.instructions, content, effort, cap)
@@ -1794,6 +1814,8 @@ class Pipeline:
             if index:
                 steps[index:] = self.fit_rest(list(routed), index, survivors[0])
             step = steps[index]
+            if self.skips(index):
+                step = replace(step, rewrites=())
             first_notes = self.gate_notes if index == 0 and plan.draft_review else None
             try:
                 survivors = self.advance(pool, survivors, step, index)
@@ -2137,10 +2159,23 @@ class Pipeline:
         kept += [draft for draft in ordered if draft not in kept]
         return kept[:plan.draft_keep]
 
+    def wide_photo(self) -> bool:
+        """A photo at least WIDE_PHOTO pixels wide. One that cannot be read counts as narrow."""
+        if not hasattr(self, "_wide_photo"):
+            try:
+                with Image.open(io.BytesIO(self.image)) as picture:
+                    self._wide_photo = picture.size[0] >= WIDE_PHOTO
+            except Exception:
+                self._wide_photo = False
+        return self._wide_photo
+
     def advance(self, pool: ThreadPoolExecutor, survivors: list[Candidate], step: Step, index: int) -> list[Candidate]:
         if self.p12_done:
             self.cut = True
             return survivors
+        if (not step.patch and index >= EDIT_FROM and step.rewrites and step.rewrites[0][0] == SOL
+                and survivors and len(survivors[0].raw or "") > EDIT_CHARS):
+            step = replace(step, patch=True)
         select_id = SELECT_ID + 10 * (index + 1)
         calls, names, owners = [], [], []
         made: list[tuple[Candidate, str, str]] = []
@@ -2311,25 +2346,6 @@ def fit_lean_call(pipeline: Pipeline, ask: Call) -> bool:
     return True
 
 
-def lean_tall(pipeline: Pipeline, source: str, image: bytes) -> str:
-    """A tall object leans a little when a large photo looks clearly down on it. One short question, else the module stays as it is."""
-    renderer = pipeline.renderer
-    leaned = lean.at_angle(source, lean.TALL_ANGLE)
-    if not leaned or not lean.large_photo(image) or renderer.over(1):
-        return source
-    ask = Call(LEAN_ID, SOL, lean.CAMERA_SYSTEM, lean.camera_content(image), "medium", CAMERA_MAX_OUTPUT, text=lean.CAMERA_SCHEMA, hard=False)
-    if not fit_lean_call(pipeline, ask):
-        return source
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="miner404") as pool:
-        reply = pipeline.run_stage(pool, [ask])[0]
-    if reply is None or reply.status != "completed":
-        return source
-    if not lean.LOOKS_DOWN <= json.loads(reply.output_text)["degrees"] <= lean.LOOKS_DOWN_MAX:
-        return source
-    lean.check_sheet(renderer.render(leaned, FRONT_JUDGE), FRONT_JUDGE.img_size)
-    return leaned
-
-
 def lean_pick(pipeline: Pipeline, source: str | None, image: bytes) -> str | None:
 
 
@@ -2341,8 +2357,6 @@ def lean_pick(pipeline: Pipeline, source: str | None, image: bytes) -> str | Non
         options = lean.angles(renderer.render(level, LEAN_SIZE_VIEW))
         if not options:
             return source
-        if options == (0, lean.TALL_ANGLE):
-            return lean_tall(pipeline, source, image)
         if options == (0, 15):
             mild = lean.at_angle(source, 15)
             if not mild or renderer.over(3):
