@@ -1433,8 +1433,6 @@ class Pipeline:
                     start: str = "plain") -> Call:
         target = prompts.TARGET_INVENTORY if start == "inventory" else prompts.TARGET_PROPORTIONS if start == "proportions" else prompts.TARGET
         content = [{"type": "input_text", "text": target}, self.target, *self.closeup, *extra]
-        if request_id == 1 and self.wide_photo():
-            content[0]["text"] += '\nBefore coding, silently map the reference silhouette onto a unit square. Locate its widest and narrowest sections, the visible top and base, and the two largest gaps inside or between parts. Build the main volumes in a shared coordinate system so their projected spans and those gaps match the photo from the reference direction. Check that thickness and depth still read from a lower oblique view. Keep the same scale relationships as you add surface detail.'
         cap = (self.late_cap if model == LATE else LA_CAP if model == ASTRA62 else self.astra_cap if model == ASTRA
                else EFFORT_MAX_OUTPUT.get(effort, GENERATE_MAX_OUTPUT))
         return Call(request_id, model, self.instructions, content, effort, cap)
@@ -2589,3 +2587,114 @@ def _light(raw: str) -> bool:
         return False
     cost = geocost.geometry_work(raw)
     return cost is None or cost.ms < geocost.LIMIT_MS
+
+
+PAIR_LABEL = ("Evidence for the two comparison notes only. Top row: first camera, Model 1 then Model 2. Bottom row: second camera, "
+              "Model 1 then Model 2. The numbers switch between rows as in the notes. The target is unchanged.")
+
+
+def pair_sheet(shots: Sequence[bytes]) -> bytes:
+    sheet = Image.new("RGB", (808, 808), (128, 128, 128))
+    for i, source in enumerate(shots):
+        tile = Image.open(io.BytesIO(source)).convert("RGB")
+        sheet.paste(tile.resize((400, 400), Image.Resampling.LANCZOS), (408 * (i % 2), 408 * (i // 2)))
+    out = io.BytesIO()
+    sheet.save(out, "JPEG", quality=92)
+    return out.getvalue()
+
+
+class PairPipeline(Pipeline):
+    """Late edits on 1328 px photos may also see the two versions that the comparison notes talk about."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.pair_shots: list[bytes] = []
+        self.pair_raw: str | None = None
+        self.show_pair = False
+        self.pair_on = not with_library(self.image)
+        self.decisive = self.last_light = False
+        self.position = 0
+        self.short_id: int | None = None
+
+    def judge_pair(self, pool: ThreadPoolExecutor, parent: Candidate, child: Candidate, request_id: int, *args: Any, **kwargs: Any) -> bool:
+        kept = super().judge_pair(pool, parent, child, request_id, *args, **kwargs)
+        if (self.pair_on and 9050 <= request_id <= 9150 and request_id % 10 == 0 and self.gate_notes
+                and len(parent.shots) >= 2 and len(child.shots) >= 2):
+            self.pair_shots = [parent.shots[0], child.shots[0], child.shots[1], parent.shots[1]]
+            self.pair_raw = (child if kept else parent).raw
+        return kept
+
+    def late_room(self, module: Candidate) -> tuple[int, int]:
+        cap, need = super().late_room(module)
+        self.show_pair = False
+        if not self.pair_on:
+            return cap, need
+        ready = bool(self.gate_notes) and self.pair_raw == module.raw
+        if not self.decisive:
+            if self.last_light:
+                return 0, need
+            if ready and self.late and self.position >= LATE_FIRST + 2 and LIGHT_NEED <= cap < need:
+                lower = cap - int(worst_case(LATE, 300, 1, 0) // PRICING["models"][LATE]["output_credits_per_token"])
+                if lower >= LIGHT_NEED:
+                    self.show_pair = self.last_light = True
+                    return lower, need
+            return cap, need
+        if ready and self.late and self.late_seen is not None:
+            self.show_pair = True
+        elif ready and not self.late:
+            held = self.end_reserve
+            try:
+                self.end_reserve += worst_case(LATE, 300, 1, 0)
+                lower, _ = super().late_room(module)
+            finally:
+                self.end_reserve = held
+            if lower >= need:
+                self.show_pair = True
+                return lower, need
+        return cap, need
+
+    def rewrite_call(self, request_id: int, model: str, effort: str, parent: Candidate, *args: Any, **kwargs: Any) -> Call:
+        call = super().rewrite_call(request_id, model, effort, parent, *args, **kwargs)
+        if (self.show_pair and model == LATE and 600 <= request_id <= 1600 and request_id % 100 == 0
+                and parent.raw == self.pair_raw and len(self.pair_shots) == 4):
+            try:
+                url = data_url(pair_sheet(self.pair_shots))
+            except Exception:
+                return call
+            call.content[-1:-1] = [{"type": "input_text", "text": PAIR_LABEL}, {"type": "input_image", "image_url": url, "detail": "high"}]
+        if request_id == self.short_id:
+            text = call.content[-1].get("text", "")
+            start, end = text.find("Compare them with the target and fix what differs"), text.find("<<<<<<< LINES")
+            if 0 <= start < end:
+                call.content[-1]["text"] = text[:start] + SHORT_EDIT + text[end:]
+        return call
+
+    def run_stage(self, pool: ThreadPoolExecutor, calls: list[Call]) -> list[Response | None]:
+        answers = super().run_stage(pool, calls)
+        if self.pair_on and [call.request_id for call in calls] == [9050, 9051]:
+            self.decisive = False
+            try:
+                one, two = [json.loads(answer.output_text) for answer in answers]
+                self.decisive = (float(one["penalty_1"]) - float(one["penalty_2"])
+                                 != float(two["penalty_1"]) - float(two["penalty_2"]))
+            except (AttributeError, TypeError, ValueError, KeyError):
+                pass
+        return answers
+
+    def fit_rest(self, base: list[Step], index: int, module: Candidate) -> list[Step]:
+        self.position = index
+        plan = super().fit_rest(base, index, module)
+        if (self.pair_on and self.late and self.late_seen and not plan[0].rewrites and base[index].rewrites
+                and 2100 <= self.late_cap < LIGHT_NEED and self.short_id is None):
+            self.short_id = REWRITE_BASE * (index + 1)
+            self.late_cap -= 100
+            plan[0] = replace(base[index], rewrites=((LATE, "medium"),), fallback=None)
+        return plan
+
+
+SHORT_EDIT = ("This short edit has room for one correction. Choose one conspicuous mismatch that the target and renders clearly confirm. "
+              "Correct it locally in one or two small self-contained line blocks. Preserve other parts. Give one short bullet then the "
+              "complete blocks. Finish the first block before any optional refinement.\n")
+
+
+Pipeline = PairPipeline
